@@ -1,0 +1,7 @@
+[
+ {"id":"7zip","name":"7-Zip","about":"Open and make zip files (Windows)","type":"github","repo":"ip7z/7zip","file":"^7z[0-9]+-x64\\.exe$"},
+ {"id":"notepadpp","name":"Notepad++","about":"Text editor (Windows)","type":"github","repo":"notepad-plus-plus/notepad-plus-plus","file":"^npp\\..*Installer\\.x64\\.exe$"},
+ {"id":"wikipedia","name":"Wikipedia","about":"The free encyclopedia (Android)","type":"fdroid","package":"org.wikipedia"},
+ {"id":"office","name":"Microsoft Office","about":"Word, Excel and PowerPoint in the real Windows box","type":"office","licence":"You need your own Microsoft 365 licence. AnyDock brings no key."},
+ {"id":"photoshop","name":"Adobe Creative Cloud","about":"For Photoshop and more, in the real Windows box","type":"direct","file":"Creative_Cloud_Set-Up.exe","url":"https://prod-rel-ffc-ccm.oobesaas.adobe.com/adobe-ffc-external/core/v1/wam/download?sapCode=KCCC&productName=Creative%20Cloud&os=win","licence":"You need your own Adobe account and plan, or their trial."}
+]
