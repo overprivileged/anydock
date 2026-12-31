@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""AnyDock 0.1 EXPERIMENTAL. Open Windows and Android apps on normal Ubuntu.
+It only connects free tools other people made: Wine, Waydroid, dockur/windows, FreeRDP.
+No tracking. No accounts. It contacts only the addresses listed in the README."""
+import argparse, hashlib, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+SHARE = HOME / "AnyDock"                       # the ONLY folder Windows apps can see
+CONF = HOME / ".config/anydock"
+DATA = HOME / ".local/share/anydock"
+LIB = Path(os.environ.get("ANYDOCK_LIB", "/usr/local/lib/anydock"))
+UNIT = "anydock-windows.service"
+# Installers that need a real Windows. Wine only translates, and these check for the real thing.
+BIG = re.compile(r"((?<!libre)(?<!open)(?<!only)office|setup\.def|o365|m365|winword|photoshop|creative.?cloud|adobe|illustrator|premiere|acrobat)", re.I)
+
+
+def run(cmd, **k):
+    return subprocess.run([str(c) for c in cmd], text=True, **k)
+
+def spawn(cmd, env=None):
+    DATA.mkdir(parents=True, exist_ok=True)
+    with open(DATA / "last.log", "ab") as log:
+        return subprocess.Popen([str(c) for c in cmd], stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+
+def say(t):
+    print(t, flush=True)
+
+def die(t):
+    say("Sorry: " + t); sys.exit(1)
+
+def need(tool, hint):
+    if not shutil.which(tool): die(f"{tool} is not installed. {hint}")
+
+def safe_name(p):
+    n = re.sub(r"[^A-Za-z0-9._-]", "_", Path(p).name).lstrip(".-")
+    return n or "file"
+
+
+# ---------- which tool? ----------
+def kind(path):
+    p = Path(path); ext = p.suffix.lower()
+    with open(p, "rb") as f: head = f.read(4)
+    if ext in (".apk", ".xapk", ".apkm"):
+        if ext != ".apk": die("this Android file type is a bundle. Please get the normal .apk file.")
+        if head[:2] != b"PK": die("this is not a real Android app file.")
+        return "android"
+    if ext == ".msi":
+        if head != b"\xd0\xcf\x11\xe0": die("this is not a real Windows installer.")
+        return "windows" if BIG.search(p.name) else "wine"
+    if ext == ".exe":
+        if head[:2] != b"MZ": die("this is not a real Windows program.")
+        return "windows" if BIG.search(p.name) else "wine"
+    if ext in (".dmg", ".pkg"): die("Mac apps are not in this version yet.")
+    die("I only know .exe, .msi and .apk files.")
+
+
+# ---------- small Windows apps: Wine, locked away from your files ----------
+def box_works():
+    if not shutil.which("bwrap"): return False
+    r = run(["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"], capture_output=True)
+    return r.returncode == 0
+
+def wine_cmd(args, boxed):
+    w = DATA / "winehome"; (w / "prefix").mkdir(parents=True, exist_ok=True); (w / "tmp").mkdir(exist_ok=True); SHARE.mkdir(exist_ok=True)
+    env = dict(os.environ, WINEDEBUG="-all", WINEPREFIX=str(w / "prefix"))
+    cmd = ["wine", *args]
+    if boxed:
+        # Empty home folder, only AnyDock's own folders inside. The rest of the system is read-only.
+        cmd = ["bwrap", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc", "--tmpfs", "/home", "--tmpfs", "/root",
+               "--tmpfs", "/media", "--tmpfs", "/mnt", "--bind", w / "tmp", "/tmp", "--bind-try", "/tmp/.X11-unix", "/tmp/.X11-unix",
+               "--bind", w, w, "--bind", SHARE, SHARE, "--chdir", SHARE]
+        rt = os.environ.get("XDG_RUNTIME_DIR")
+        if rt:
+            cmd += ["--tmpfs", rt]
+            for n in (os.environ.get("WAYLAND_DISPLAY", "wayland-0"), "pulse", "pipewire-0"): cmd += ["--ro-bind-try", f"{rt}/{n}", f"{rt}/{n}"]
+        xa = os.environ.get("XAUTHORITY")
+        if xa and Path(xa).exists(): cmd += ["--ro-bind", xa, xa]
+        cmd += ["wine", *args]
+    return cmd, env
+
+def open_wine(path, args=()):
+    need("wine", "Run install.sh again.")
+    boxed = box_works(); SHARE.mkdir(exist_ok=True)
+    f = SHARE / safe_name(path)
+    if Path(path).resolve() != f.resolve(): shutil.copy2(path, f)
+    a = ["msiexec", "/i", str(f)] if f.suffix.lower() == ".msi" else [str(f)]
+    say(f"Opening {f.name} with Wine" + (", locked away from your own files." if boxed else ".\nWARNING: the lock does not work on this computer, so this app CAN read your files."))
+    if not boxed and not yes("Open it anyway?"): return 1
+    cmd, env = wine_cmd([*a, *args], boxed); t = time.time(); p = spawn(cmd, env)
+    while time.time() - t < 12:
+        if p.poll() is not None: break
+        time.sleep(0.5)
+    if p.poll() not in (None, 0):
+        say("Wine could not open it. Wine only translates Windows, and some apps need the real one.")
+        if yes("Try it in the real Windows box?"): return open_windows(path)
+        return 1
+    return 0
+
+def wine_apps():
+    c = DATA / "winehome/prefix/drive_c"; out = {}; bad = re.compile(r"unins|help|readme|website|setup|update|crash|report", re.I)
+    for b in [c / "ProgramData/Microsoft/Windows/Start Menu/Programs", *c.glob("users/*/AppData/Roaming/Microsoft/Windows/Start Menu/Programs")]:
+        for f in b.rglob("*.lnk"):
+            if not bad.search(f.stem): out[f.stem] = str(f)
+    # Some installers make no Start menu entry in Wine. Then show the program files themselves.
+    stock = {"windows", "users", "programdata", "common files", "internet explorer", "windows media player", "windows nt", "program files", "program files (x86)"}
+    for d in [*c.glob("*"), *c.glob("Program Files*/*")]:
+        if d.is_dir() and d.name.lower() not in stock and not any(d.name.lower() in n.lower() for n in out):
+            for f in [*d.glob("*.exe"), *d.glob("*/*.exe")][:12]:
+                if not bad.search(f.stem): out[f"{d.name}: {f.stem}"] = str(f)
+    return out
+
+
+# ---------- big Windows apps: a real Windows in a box ----------
+def unit(action):
+    return run(["systemctl", action, UNIT]).returncode
+
+def win_state():
+    if unit_active():
+        s = SHARE / ".anydock/ready.txt"
+        return "ready" if s.exists() and time.time() - s.stat().st_mtime > 90 else "installing"
+    return "off"
+
+def unit_active():
+    return run(["systemctl", "is-active", "--quiet", UNIT]).returncode == 0
+
+def rdp_open():
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", 47389), 3) as s:
+            s.settimeout(5); s.sendall(bytes.fromhex("030000130ee000000000000100080003000000")); return len(s.recv(4)) == 4
+    except OSError: return False
+
+def win_up(wait=5400):
+    SHARE.mkdir(exist_ok=True)
+    if not (LIB / "compose.yml").exists(): die("the Windows box is not set up. Run install.sh again.")
+    if not unit_active():
+        say("Starting Windows...")
+        if unit("start"): die("Windows did not start. Look at: journalctl -u " + UNIT)
+    t = time.time(); told = 0
+    while not (win_state() == "ready" and rdp_open()):
+        if not unit_active(): die("the Windows box stopped. Look at: journalctl -u " + UNIT)
+        if time.time() - t > wait: die("Windows needs too long.")
+        if time.time() - told > 60:
+            say("Windows is installing itself. The first time can take up to an hour." if win_state() == "installing" else "Windows is starting..."); told = time.time()
+        time.sleep(5)
+
+def rdp(extra, name):
+    if name != "desktop" and run(["pgrep", "-u", str(os.getuid()), "-f", "rdp.args.desktop"], capture_output=True).returncode == 0:
+        die("the full Windows desktop is open. Please open the app in there, or close the desktop and wait 2 minutes.")
+    x = shutil.which("xfreerdp3") or shutil.which("xfreerdp") or die("FreeRDP is not installed. Run install.sh again.")
+    pw = (CONF / "windows.pass").read_text().strip()
+    # The password goes through a private file, so other programs cannot read it from the process list.
+    af = CONF / ("rdp.args.desktop" if name == "desktop" else "rdp.args"); af.touch(mode=0o600); os.chmod(af, 0o600)
+    af.write_text("\n".join(["/v:127.0.0.1:47389", "/u:any", "/p:" + pw, "/cert:ignore", "+clipboard", "/sound", "/dynamic-resolution" if name == "desktop" else "-wallpaper", f"/wm-class:anydock-{safe_name(name)}", *extra]) + "\n")
+    return spawn([x, f"/args-from:file:{af}"])
+
+def open_windows(path):
+    win_up(); f = SHARE / safe_name(path)
+    if Path(path).resolve() != f.resolve(): shutil.copy2(path, f)
+    say(f"Opening {f.name} in the real Windows box.")
+    return keep(rdp([f"/app:program:C:\\OEM\\open.cmd,name:{f.stem},cmd:{f.name}"], f.stem))
+
+def keep(p):
+    time.sleep(8)
+    if p.poll() not in (None, 0): say("The window closed right away. Try: anydock windows desktop"); return 1
+    return 0
+
+def win_apps():
+    try: return {a["name"]: a["path"] for a in json.loads((SHARE / ".anydock/apps.json").read_text("utf-8-sig"))}
+    except (OSError, ValueError, KeyError, TypeError): return {}
+
+
+# ---------- Android ----------
+def open_android(path, package=None):
+    need("waydroid", "Run install.sh again.")
+    if os.environ.get("XDG_SESSION_TYPE") != "wayland" and not os.environ.get("WAYLAND_DISPLAY"): die("Android apps need a Wayland session. Log out and pick the normal Ubuntu session.")
+    android_up()
+    for _ in range(30):  # right after the start, Android needs a moment before it can list its apps
+        before = set(android_apps().values())
+        if before: break
+        time.sleep(2)
+    else: die("Android is running, but it does not answer. Please restart the computer once and try again.")
+    r = run(["waydroid", "app", "install", Path(path).resolve()], capture_output=True)
+    if r.returncode: die("Android did not accept this app: " + (r.stderr or r.stdout).strip()[-300:])
+    for _ in range(20):
+        now = set(android_apps().values()); new = now - before
+        start = package if package in now else new.pop() if len(new) == 1 else None
+        if start: spawn(["waydroid", "app", "launch", start]); say("Installed and opened."); return 0
+        time.sleep(1)
+    say("Installed. Find it with: anydock apps"); return 0
+
+def android_up():
+    if "RUNNING" in run(["waydroid", "status"], capture_output=True).stdout.split("Container")[0]: return
+    say("Starting Android..."); spawn(["waydroid", "session", "start"])
+    for _ in range(90):
+        if "RUNNING" in run(["waydroid", "status"], capture_output=True).stdout.split("Container")[0]: break
+        time.sleep(2)
+    else: die("Android did not start. If you just installed AnyDock, restart the computer once. Details: sudo tail -40 /var/lib/waydroid/waydroid.log")
+    # every Android app in its own window, not one big tablet
+    if run(["waydroid", "prop", "get", "persist.waydroid.multi_windows"], capture_output=True).stdout.strip() != "true":
+        run(["waydroid", "prop", "set", "persist.waydroid.multi_windows", "true"]); run(["waydroid", "session", "stop"]); time.sleep(4)
+        spawn(["waydroid", "session", "start"]); time.sleep(25)
+
+def android_apps():
+    out, name = {}, None
+    for l in run(["waydroid", "app", "list"], capture_output=True).stdout.splitlines() if shutil.which("waydroid") else []:
+        k, _, v = l.partition(":")
+        if k.strip() == "Name": name = v.strip()
+        elif k.strip() == "packageName" and name: out[name] = v.strip(); name = None
+    return out
+
+
+# ---------- can this app read my files? Always a real test, never a guess ----------
+def check():
+    secret = HOME / f"anydock-fake-secret-{os.getpid()}.txt"; word = "PINEAPPLE" + os.urandom(6).hex(); secret.write_text(word); res = {}
+    try:
+        for label, boxed in (("Wine apps opened by AnyDock", True), ("normal Wine, for comparison", False)):
+            if not shutil.which("wine") or (boxed and not box_works()): res[label] = "not tested"; continue
+            cmd, env = wine_cmd(["cmd", "/c", "type", "Z:" + str(secret).replace("/", "\\")], boxed)
+            control, _ = wine_cmd(["cmd", "/c", "echo", "alive"], boxed)
+            try:
+                if "alive" not in run(control, env=env, capture_output=True, timeout=240).stdout: res[label] = "not tested (Wine did not run)"; continue
+                res[label] = "YES, it can read your files" if word in run(cmd, env=env, capture_output=True, timeout=120).stdout else "no"
+            except subprocess.TimeoutExpired: res[label] = "not tested (too slow)"
+        res["Real Windows box"] = f"only the folder {SHARE}" if box_mounts_ok() else "not tested"
+        res["Android apps"] = "not tested on this computer"
+    finally: secret.unlink(missing_ok=True)
+    say("Can it read a fake secret file in your home folder?")
+    for k, v in res.items(): say(f"  {k}: {v}")
+    return 0
+
+def box_mounts_ok():
+    """Reads the box's own config: exactly one folder of the user may be shared."""
+    try: vols = re.findall(r'"([^"]+):(/[a-z]+)"', (LIB / "compose.yml").read_text())
+    except OSError: return False
+    return [h for h, c in vols if c == "/shared"] == [str(SHARE)] and "privileged" not in (LIB / "compose.yml").read_text()
+
+
+# ---------- store: only links to the makers' own downloads ----------
+def catalog():
+    return json.loads((LIB / "store.json").read_text())
+
+def get(url, dest):
+    if not url.startswith("https://"): die("only secure https downloads are allowed.")
+    say("Downloading from " + url.split("/")[2])
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "AnyDock"}), timeout=60) as r, open(dest, "wb") as f: shutil.copyfileobj(r, f)
+
+def jget(url):
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "AnyDock"}), timeout=60) as r: return json.load(r)
+
+def store_install(i):
+    a = next((x for x in catalog() if x["id"] == i), None) or die(f"'{i}' is not in the store. See: anydock store")
+    if a.get("licence"): say("Note: " + a["licence"])
+    if a["type"] == "page": say("Download it from the maker's own page, then open the file with AnyDock:\n  " + a["url"]); spawn(["xdg-open", a["url"]]); return 0
+    if a["type"] == "office": win_up(); return keep(rdp(["/app:program:C:\\OEM\\office.cmd,name:Office setup"], "office-setup"))
+    want = None
+    if a["type"] == "github":
+        rel = jget(f"https://api.github.com/repos/{a['repo']}/releases/latest"); s = next((x for x in rel["assets"] if re.search(a["file"], x["name"])), None) or die("the maker has no matching file right now.")
+        url, name = s["browser_download_url"], s["name"]; want = (s.get("digest") or "").removeprefix("sha256:")
+    elif a["type"] == "direct": url, name = a["url"], a["file"]
+    else:  # f-droid
+        d = jget(f"https://f-droid.org/api/v1/packages/{a['package']}"); name = f"{a['package']}_{d['suggestedVersionCode']}.apk"; url = "https://f-droid.org/repo/" + name
+    dl = DATA / "downloads"; dl.mkdir(parents=True, exist_ok=True); f = dl / safe_name(name); get(url, f)
+    if want:
+        if hashlib.sha256(f.read_bytes()).hexdigest() != want: f.unlink(); die("the file is not the one the maker published. I deleted it.")
+        say("Checked: this is exactly the file the maker published.")
+    else: say("The maker gives no checksum I can compare here. It came over a secure connection from their server.")
+    return open_android(f, a["package"]) if a["type"] == "fdroid" else open_file(f)
+
+
+# ---------- everyday commands ----------
+def yes(q):
+    if os.environ.get("ANYDOCK_YES"): return True
+    if sys.stdin.isatty(): return input(q + " [y/N] ").strip().lower() in ("y", "yes")
+    return shutil.which("zenity") is not None and run(["zenity", "--question", "--title=AnyDock", "--text", q]).returncode == 0
+
+def open_file(path, force=None):
+    if not Path(path).is_file(): die(f"I can't find {path}")
+    return {"wine": open_wine, "windows": open_windows, "android": open_android}[force or kind(path)](path)
+
+def all_apps():
+    return [("wine", n, p) for n, p in wine_apps().items()] + [("windows", n, p) for n, p in win_apps().items()] + [("android", n, p) for n, p in android_apps().items()]
+
+def run_app(name):
+    m = [a for a in all_apps() if a[1].lower() == name.lower()] or [a for a in all_apps() if name.lower() in a[1].lower()] or [a for a in all_apps() if name.lower() in a[2].lower()]
+    if not m: die(f"no app called {name}. See: anydock apps")
+    k, n, p = m[0]; say(f"Opening {n} ({k})")
+    if k == "wine": cmd, env = wine_cmd(["start", "/unix", p], box_works()); spawn(cmd, env); return 0
+    if k == "android": android_up(); spawn(["waydroid", "app", "launch", p]); return 0
+    win_up(); return keep(rdp([f"/app:program:{p},name:{n.replace(',', ' ')}"], n))
+
+def status():
+    say(f"Wine:     {'ready' if shutil.which('wine') else 'missing'}, locked away from your files: {'yes' if box_works() else 'NO'}")
+    say(f"Android:  {'ready' if Path('/var/lib/waydroid/images/system.img').exists() or Path('/usr/share/waydroid-extra/images/system.img').exists() else 'missing'}")
+    say(f"Windows:  {win_state()}"); say(f"Shared folder: {SHARE}"); return 0
+
+def gui():
+    import gi
+    gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gio, GLib, Gtk
+    me = [sys.executable, os.path.realpath(__file__)]
+    def activate(app):
+        win = Adw.ApplicationWindow(application=app, title="AnyDock", default_width=760, default_height=620)
+        toast = Adw.ToastOverlay(); page = Adw.PreferencesPage(); view = Adw.ToolbarView(); view.add_top_bar(Adw.HeaderBar()); view.set_content(page); toast.set_child(view); win.set_content(toast)
+        def go(args, text): spawn([*me, *args]); toast.add_toast(Adw.Toast(title=text))
+        def row(group, title, sub, label, cb):
+            r = Adw.ActionRow(title=GLib.markup_escape_text(title), subtitle=GLib.markup_escape_text(sub)); b = Gtk.Button(label=label, valign=Gtk.Align.CENTER); b.connect("clicked", lambda *_: cb()); r.add_suffix(b); group.add(r)
+        def pick():
+            def done(d, res):
+                try: go(["open", d.open_finish(res).get_path()], "Opening...")
+                except GLib.Error: pass
+            Gtk.FileDialog(title="Pick a Windows or Android app").open(win, None, done)
+        g = Adw.PreferencesGroup(title="Open"); page.add(g)
+        row(g, "Open a file", ".exe, .msi or .apk. AnyDock picks the right tool.", "Choose", pick)
+        row(g, "Real Windows desktop", "For Office and other big apps. Needs your own Windows licence.", "Open", lambda: go(["windows", "desktop"], "Starting Windows..."))
+        g = Adw.PreferencesGroup(title="My apps"); page.add(g); apps = all_apps()
+        for k, n, _ in apps[:60]: row(g, n, {"wine": "Windows app, small", "windows": "Windows app, real Windows", "android": "Android app"}[k], "Open", lambda n=n: go(["run", n], "Opening " + n))
+        if not apps: g.add(Adw.ActionRow(title="Nothing here yet"))
+        g = Adw.PreferencesGroup(title="Store", description="Only the makers' own downloads."); page.add(g)
+        for a in catalog(): row(g, a["name"], a["about"], "Get", lambda a=a: go(["store", "install", a["id"]], "Getting " + a["name"]))
+        win.present()
+    app = Adw.Application(application_id="io.github.overprivileged.AnyDock", flags=Gio.ApplicationFlags.NON_UNIQUE); app.connect("activate", activate); return app.run([])
+
+def main():
+    p = argparse.ArgumentParser(prog="anydock", description="Open Windows and Android apps on Ubuntu. Experimental."); s = p.add_subparsers(dest="c")
+    o = s.add_parser("open", help="open an .exe, .msi or .apk"); o.add_argument("file"); o.add_argument("--with", dest="force", choices=["wine", "windows", "android"])
+    st = s.add_parser("store", help="show or install apps"); st.add_argument("what", nargs="?", choices=["install"]); st.add_argument("id", nargs="?")
+    s.add_parser("apps", help="list your apps"); r = s.add_parser("run", help="open an installed app"); r.add_argument("name", nargs="+")
+    w = s.add_parser("windows", help="the real Windows box"); w.add_argument("do", choices=["start", "stop", "desktop"])
+    s.add_parser("check", help="can apps read my files?"); s.add_parser("status"); s.add_parser("gui")
+    a = p.parse_args()
+    if os.geteuid() == 0: die("please don't run AnyDock as admin.")
+    if a.c == "open": return open_file(a.file, a.force)
+    if a.c == "store":
+        if a.what: return store_install(a.id or die("which app? See: anydock store"))
+        for x in catalog(): say(f"  {x['id']:<12} {x['name']}: {x['about']}")
+        return 0
+    if a.c == "apps":
+        for k, n, _ in all_apps(): say(f"  {k:<8} {n}")
+        return 0
+    if a.c == "run": return run_app(" ".join(a.name))
+    if a.c == "windows":
+        if a.do == "stop": return unit("stop")
+        win_up(); return keep(rdp([], "desktop")) if a.do == "desktop" else 0
+    if a.c == "check": return check()
+    if a.c == "status": return status()
+    return gui()
+
+if __name__ == "__main__":
+    try: sys.exit(main())
+    except urllib.error.HTTPError as e: die("the download server said no right now (GitHub allows only a limited number of requests per hour). Try again later." if e.code in (403, 429) else f"the download server answered with error {e.code}.")
+    except (urllib.error.URLError, TimeoutError): die("no connection to the download server.")
+    except KeyboardInterrupt: sys.exit(130)
